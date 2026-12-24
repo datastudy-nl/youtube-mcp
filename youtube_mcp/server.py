@@ -1,5 +1,6 @@
 """MCP server that uploads videos to YouTube and sets up channels."""
 import json
+import logging
 import os
 import pickle
 import sys
@@ -25,6 +26,7 @@ CLIENT_SECRET = Path(os.environ.get("YOUTUBE_CLIENT_SECRET") or HOME / "client_s
 TOKENS = HOME / "tokens"
 SCOPES = ["https://www.googleapis.com/auth/youtube"]
 APPROVAL_SECONDS = 15 * 60
+logging.getLogger("google_auth_oauthlib").setLevel(logging.WARNING)  # it would log the login code
 
 server = MCPServer("youtube", instructions=(
     "Uploads videos to YouTube and sets up channels. Each upload and each channel change opens a window on the "

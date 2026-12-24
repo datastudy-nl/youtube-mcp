@@ -1,15 +1,12 @@
 """MCP server that uploads videos to YouTube and sets up channels."""
-import json
 import logging
 import os
 import pickle
-import sys
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
-import anyio
 from anyio.to_thread import run_sync
 from google.auth.exceptions import RefreshError, TransportError
 from google_auth_oauthlib.flow import InstalledAppFlow, WSGITimeoutError
@@ -18,21 +15,20 @@ from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload
 from httplib2 import HttpLib2Error
 from mcp.server import MCPServer
-from mcp.server.mcpserver import Context
+from mcp.server.mcpserver import Context, Elicit, Resolve
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import AwareDatetime
+from pydantic import AwareDatetime, BaseModel
 
 HOME = Path.home() / ".youtube-mcp"
 CLIENT_SECRET = Path(os.environ.get("YOUTUBE_CLIENT_SECRET") or HOME / "client_secret.json")
 TOKENS = HOME / "tokens"
 SCOPES = ["https://www.googleapis.com/auth/youtube"]
-APPROVAL_SECONDS = 15 * 60
 logging.getLogger("google_auth_oauthlib").setLevel(logging.WARNING)  # it would log the login code
 
 server = MCPServer("youtube", instructions=(
-    "Uploads and schedules videos on YouTube and sets up channels. Each upload and each change opens a window on the "
-    "user's computer, and nothing is sent until they click the button there. Tell the user the window is open. "
-    "If they say no, stop and ask what they want to change. Never retry on your own."))
+    "Uploads and schedules videos on YouTube and sets up channels. Each upload and each change asks the user "
+    "for approval in the chat, and nothing is sent until they accept. If they say no, stop and ask what they want "
+    "to change. Never retry on your own."))
 
 
 def service(channel):
@@ -49,6 +45,11 @@ def fetch(youtube):
     if not items:
         raise ToolError("This Google account has no YouTube channel yet. Create one on youtube.com first.")
     return items[0]
+
+
+def find(youtube, names):
+    found = youtube.videos().list(part="snippet,status", id=",".join(names), maxResults=50).execute()
+    return {video["id"]: video for video in found["items"]}
 
 
 def summary(channel):
@@ -81,15 +82,15 @@ async def google(call, *args, **kwargs):
         raise ToolError(f"No connection with YouTube: {error}") from error
 
 
-async def approve(channel, action, fields, file=None):
-    """Only a click in the window approves. A closed window, a crash or a timeout all count as no."""
-    ask = {"channel": f"{channel['name']} ({channel['channel']})", "action": action, "fields": fields, "file": file}
-    with anyio.move_on_after(APPROVAL_SECONDS):
-        window = await anyio.run_process([sys.executable, str(Path(__file__).with_name("window.py"))],
-                                         input=json.dumps(ask).encode(), check=False)
-        if window.stdout.strip() == b"yes":
-            return
-    raise ToolError("The user did not approve this, so nothing was sent to YouTube. Ask them what they want.")
+class Approval(BaseModel):
+    """No fields: the user only picks accept or decline. A tool that asks for this does not run without accept."""
+
+
+def question(channel, ask, fields):
+    """What the user reads in the chat. Their answer only counts for exactly this text, so everything that matters is in it."""
+    lines = [f"{name[0].upper()}{name[1:].replace('_', ' ')}: {({True: 'yes', False: 'no', '': 'empty'}.get(value, value))}"
+             for name, value in fields.items()]
+    return Elicit("\n".join([ask, f"Channel: {channel['name']} ({channel['channel']})", "", *lines]), Approval)
 
 
 def existing(path):
@@ -140,8 +141,26 @@ async def channels() -> list[dict]:
     return found
 
 
+def channel_changes(before, description, keywords, country, language, trailer, made_for_kids):
+    if keywords is not None:
+        keywords = " ".join(f'"{word}"' if " " in word else word for word in keywords)
+    settings = {"description": description, "keywords": keywords, "country": country, "language": language,
+                "trailer": trailer, "made_for_kids": made_for_kids}
+    return {name: value for name, value in settings.items() if value is not None and value != before[name]}
+
+
+async def ask_channel(channel, description, keywords, country, language, trailer, made_for_kids, banner,
+                      watermark) -> Elicit[Approval] | Approval:
+    before = summary(await google(fetch, await google(service, channel)))
+    changes = channel_changes(before, description, keywords, country, language, trailer, made_for_kids)
+    fields = {name: f"{value}\n(now: {before[name] or 'empty'})" for name, value in changes.items()}
+    fields |= {name: existing(path) for name, path in {"banner": banner, "watermark": watermark}.items() if path}
+    return question(before, "Change this channel?", fields) if fields else Approval()
+
+
 @server.tool()
 async def update_channel(
+    approval: Annotated[Approval, Resolve(ask_channel)],
     channel: str | None = None,
     description: str | None = None,
     keywords: list[str] | None = None,
@@ -152,7 +171,7 @@ async def update_channel(
     banner: str | None = None,
     watermark: str | None = None,
 ) -> dict:
-    """Change the settings of a channel, after the user approves it in a window. What you leave out stays as it is.
+    """Change the settings of a channel, after the user approves it in the chat. What you leave out stays as it is.
 
     The name, handle, profile picture and links can only be changed by the user in YouTube Studio.
 
@@ -167,21 +186,9 @@ async def update_channel(
         banner: Path of a 16:9 JPG or PNG, at least 2048x1152, at most 6 MB.
         watermark: Path of a square JPG or PNG, 150 to 1920 pixels, at most 1 MB. Shown during all videos.
     """
-    banner, watermark = banner and existing(banner), watermark and existing(watermark)
     youtube = await google(service, channel)
     current = await google(fetch, youtube)
-    before = summary(current)
-    if keywords is not None:
-        keywords = " ".join(f'"{word}"' if " " in word else word for word in keywords)
-    settings = {"description": description, "keywords": keywords, "country": country, "language": language,
-                "trailer": trailer, "made_for_kids": made_for_kids}
-    changes = {name: value for name, value in settings.items() if value is not None and value != before[name]}
-    fields = {name: f"{value}\n\nNow: {before[name] or 'empty'}" for name, value in changes.items()}
-    fields |= {name: path for name, path in {"banner": banner, "watermark": watermark}.items() if path}
-    if not fields:
-        return before
-    await approve(before, "Change channel", fields)
-
+    changes = channel_changes(summary(current), description, keywords, country, language, trailer, made_for_kids)
     steps = {}
     names = {"language": "defaultLanguage", "trailer": "unsubscribedTrailer"}
     branding = {names.get(name, name): value for name, value in changes.items() if name != "made_for_kids"}
@@ -208,9 +215,35 @@ async def update_channel(
     return summary(await google(fetch, youtube))
 
 
+async def look(file: str) -> str:
+    seen = os.stat(existing(file))
+    return f"{Path(file).resolve()} ({seen.st_size / 1e6:.1f} MB, saved {datetime.fromtimestamp(seen.st_mtime):%d %B %Y %H:%M:%S.%f})"
+
+
+async def ask_upload(title, description, visibility, made_for_kids, ai_content, tags, category, language, publish_at,
+                     paid_promotion, notify_subscribers, thumbnail, channel,
+                     seen: Annotated[str, Resolve(look)]) -> Elicit[Approval]:
+    return question(summary(await google(fetch, await google(service, channel))), "Upload this video to YouTube?", {
+        "title": title,
+        "visibility": f"private, then public at {publish_at:%d %B %Y %H:%M %z}" if publish_at else visibility,
+        "made for kids": made_for_kids,
+        "realistic AI content": ai_content,
+        "paid promotion": paid_promotion,
+        "notify subscribers": notify_subscribers,
+        "category": category,
+        "language": language or "not set",
+        "file": seen,
+        "thumbnail": existing(thumbnail) if thumbnail else "chosen by YouTube",
+        "tags": ", ".join(tags or []),
+        "description": description,
+    })
+
+
 @server.tool()
 async def upload_video(
     ctx: Context,
+    seen: Annotated[str, Resolve(look)],
+    approval: Annotated[Approval, Resolve(ask_upload)],
     file: str,
     title: str,
     description: str,
@@ -226,7 +259,7 @@ async def upload_video(
     thumbnail: str | None = None,
     channel: str | None = None,
 ) -> dict:
-    """Upload one video, after the user approves it in a window that shows everything below.
+    """Upload one video, after the user approves it in the chat, where everything below is shown.
 
     Args:
         file: Path of the video. YouTube makes it a Short by itself when it is vertical or square and at most 3 minutes.
@@ -245,27 +278,10 @@ async def upload_video(
         thumbnail: Path of a JPG or PNG. Not for Shorts, which only take one after YouTube has processed them.
         channel: Handle, such as @name. Only needed when more than one channel is logged in.
     """
-    file, thumbnail = existing(file), thumbnail and existing(thumbnail)
-    size = os.stat(file)
     youtube = await google(service, channel)
     target = summary(await google(fetch, youtube))
-    await approve(target, "Upload video", {
-        "title": title,
-        "visibility": f"private, then public at {publish_at:%d %B %Y %H:%M %z}" if publish_at else visibility,
-        "made for kids": made_for_kids,
-        "realistic AI content": ai_content,
-        "paid promotion": paid_promotion,
-        "notify subscribers": notify_subscribers,
-        "category": category,
-        "language": language or "not set",
-        "file": f"{file} ({size.st_size / 1e6:.1f} MB)",
-        "thumbnail": thumbnail or "chosen by YouTube",
-        "description": description,
-        "tags": ", ".join(tags or []),
-    }, file)
-    now = os.stat(file)
-    if (now.st_size, now.st_mtime_ns) != (size.st_size, size.st_mtime_ns):
-        raise ToolError("The file changed after the window opened, so it was not uploaded.")
+    if await look(file) != seen:
+        raise ToolError("The file changed after the question, so it was not uploaded.")
 
     snippet = {"title": title, "description": description, "tags": tags or [], "categoryId": category}
     if language:
@@ -300,9 +316,25 @@ async def upload_video(
     return result
 
 
+async def ask_schedule(times, ai_content, channel) -> Elicit[Approval]:
+    youtube = await google(service, channel)
+    videos = await google(find, youtube, times)
+    for name, time in times.items():
+        if name not in videos:
+            raise ToolError(f"There is no video {name} on this channel.")
+        if videos[name]["status"]["privacyStatus"] != "private":
+            raise ToolError(f"Video {name} is {videos[name]['status']['privacyStatus']}. Only private videos can be scheduled.")
+        if time <= datetime.now(timezone.utc):
+            raise ToolError(f"The time for {name} is in the past, which would make it public at once.")
+    return question(summary(await google(fetch, youtube)), "Schedule these videos?", {
+        f"{i}. {videos[name]['snippet']['title']}": f"public at {times[name]:%A %d %B %Y %H:%M %z}, https://youtu.be/{name}"
+        for i, name in enumerate(sorted(times, key=times.get), 1)} | {"realistic AI content": ai_content})
+
+
 @server.tool()
-async def schedule_videos(times: dict[str, AwareDatetime], ai_content: bool, channel: str | None = None) -> dict:
-    """Make private videos that are already on YouTube public at a set time, after the user approves the list in a window.
+async def schedule_videos(approval: Annotated[Approval, Resolve(ask_schedule)], times: dict[str, AwareDatetime],
+                          ai_content: bool, channel: str | None = None) -> dict:
+    """Make private videos that are already on YouTube public at a set time, after the user approves the list in the chat.
 
     Also moves a time that was set before. Only for videos that were never public. New videos can get a time in upload_video.
 
@@ -313,23 +345,9 @@ async def schedule_videos(times: dict[str, AwareDatetime], ai_content: bool, cha
         channel: Handle, such as @name. Only needed when more than one channel is logged in.
     """
     youtube = await google(service, channel)
-    target = summary(await google(fetch, youtube))
-    found = await google(youtube.videos().list(part="snippet,status", id=",".join(times), maxResults=50).execute)
-    videos = {video["id"]: video for video in found["items"]}
-    for name, time in times.items():
-        if name not in videos:
-            raise ToolError(f"There is no video {name} on this channel.")
-        if videos[name]["status"]["privacyStatus"] != "private":
-            raise ToolError(f"Video {name} is {videos[name]['status']['privacyStatus']}. Only private videos can be scheduled.")
-        if time <= datetime.now(timezone.utc):
-            raise ToolError(f"The time for {name} is in the past, which would make it public at once.")
-    order = sorted(times, key=times.get)
-    await approve(target, "Schedule videos", {
-        f"{i}. {videos[name]['snippet']['title']}": f"public at {times[name]:%A %d %B %Y %H:%M %z}, https://youtu.be/{name}"
-        for i, name in enumerate(order, 1)} | {"realistic AI content": ai_content})
-
+    videos = await google(find, youtube, times)
     done = {}
-    for name in order:
+    for name in sorted(times, key=times.get):
         # YouTube clears every setting that is missing here, so send the current ones along
         keep = {key: value for key, value in videos[name]["status"].items()
                 if key in ("privacyStatus", "embeddable", "license", "publicStatsViewable", "selfDeclaredMadeForKids")}

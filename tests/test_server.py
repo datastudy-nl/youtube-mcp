@@ -2,7 +2,6 @@
 import json
 import os
 import pickle
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,6 +15,8 @@ from google.auth.exceptions import RefreshError
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from mcp.client import Client
+from mcp.shared.exceptions import MCPError
+from mcp_types import ElicitResult
 
 from youtube_mcp import server
 
@@ -76,31 +77,38 @@ class ServerTest(unittest.TestCase):
         self.args = {"file": str(self.video), "title": "Title", "description": "Line 1\nLine 2", "visibility": "public",
                      "made_for_kids": False, "ai_content": True, "tags": ["a", "b c"]}
 
-    def call(self, tool, args, youtube, window="print('yes')"):
-        """Call a tool like a real client. The code in window plays the user in the approval window."""
-        (self.folder / "window.py").write_text(window)
+    def call(self, tool, args, youtube, action="accept", while_asking=lambda: None, mode="auto"):
+        """Call a tool like a real chat app. The action is what the user answers, None is an app that cannot ask."""
+        self.asked = []
+
+        async def user(_, params):
+            self.asked.append(params.message)
+            while_asking()
+            return ElicitResult(action=action, content={} if action == "accept" else None)
 
         async def run():
-            async with Client(server.server) as client:
-                return await client.call_tool(tool, args)
+            async with Client(server.server, elicitation_callback=user if action else None, mode=mode) as client:
+                try:
+                    result = await client.call_tool(tool, args)
+                except MCPError as error:
+                    return True, str(error)
+                return result.is_error, "".join(part.text for part in result.content)
 
-        with patch.object(server, "service", lambda channel: build("youtube", "v3", http=youtube, cache_discovery=False)), \
-                patch.object(server, "__file__", str(self.folder / "server.py")):
-            result = anyio.run(run)
-        return result.is_error, "".join(part.text for part in result.content)
+        with patch.object(server, "service", lambda channel: build("youtube", "v3", http=youtube, cache_discovery=False)):
+            return anyio.run(run)
 
     def test_upload_sends_what_was_approved(self):
         youtube = FakeYouTube()
-        window = "import sys, pathlib; pathlib.Path(__file__).with_name('shown').write_bytes(sys.stdin.buffer.read()); print('yes')"
-        error, text = self.call("upload_video", self.args, youtube, window)
+        error, text = self.call("upload_video", self.args, youtube)
         self.assertFalse(error, text)
         self.assertEqual(json.loads(text)["url"], "https://youtu.be/vid")
         (name, body, query), (_, sent, _) = youtube.sent
         self.assertEqual((name, sent), ("videos", b"video"))
         self.assertEqual(body["snippet"], {"title": "Title", "description": "Line 1\nLine 2", "tags": ["a", "b c"], "categoryId": "22"})
         self.assertEqual(body["status"], {"privacyStatus": "public", "selfDeclaredMadeForKids": False, "containsSyntheticMedia": True})
-        shown = json.loads((self.folder / "shown").read_text())
-        self.assertEqual((shown["channel"], shown["fields"]["title"], shown["fields"]["visibility"]), ("Test (@test)", "Title", "public"))
+        for shown in ("Channel: Test (@test)", "Title: Title", "Visibility: public", "Made for kids: no", "Realistic AI content: yes",
+                      "Description: Line 1\nLine 2", "Tags: a, b c", "clip.mp4"):
+            self.assertIn(shown, self.asked[0])
 
     def test_large_video_goes_in_parts(self):
         content = os.urandom(20_000_000)
@@ -111,30 +119,33 @@ class ServerTest(unittest.TestCase):
         parts = [body for name, body, _ in youtube.sent if name == "bytes"]
         self.assertEqual((len(parts), b"".join(parts) == content), (3, True))
 
-    def test_nothing_is_sent_without_a_click(self):
-        for window in ("", "print('no')", "raise SystemExit(1)", "print('yes, but no')"):
+    def test_nothing_is_sent_without_a_yes(self):
+        for action, mode in ((a, m) for a in ("decline", "cancel", None) for m in ("auto", "legacy")):
             for tool, args in (("upload_video", self.args), ("update_channel", {"description": "new"}),
                                ("schedule_videos", {"times": {"a_1": "2999-01-01T18:00:00Z"}, "ai_content": False})):
                 youtube = FakeYouTube()
-                error, text = self.call(tool, args, youtube, window)
-                self.assertTrue(error)
-                self.assertIn("did not approve", text)
+                error, text = self.call(tool, args, youtube, action, mode=mode)
+                self.assertTrue(error, (tool, action, mode, text))
                 self.assertEqual(youtube.sent, [])
 
-    def test_time_runs_out(self):
+    def test_file_swapped_during_the_question(self):
+        """Newer apps get the question again for the new file, older ones an error. Neither uploads what was not approved."""
+        def swap():
+            if len(self.asked) == 1:
+                self.video.write_bytes(b"something else entirely")
         youtube = FakeYouTube()
-        with patch.object(server, "APPROVAL_SECONDS", 1):
-            error, _ = self.call("upload_video", self.args, youtube, "import time; time.sleep(4); print('yes')")
-        self.assertTrue(error)
-        self.assertEqual(youtube.sent, [])
-
-    def test_file_swapped_after_the_window_opened(self):
+        error, text = self.call("upload_video", self.args, youtube, while_asking=swap)
+        self.assertEqual((error, len(self.asked)), (False, 2), text)
+        self.assertNotEqual(*self.asked)
         youtube = FakeYouTube()
-        swap = "import pathlib; pathlib.Path(__file__).with_name('clip.mp4').write_bytes(b'something else'); print('yes')"
-        error, text = self.call("upload_video", self.args, youtube, swap)
-        self.assertTrue(error)
+        error, text = self.call("upload_video", self.args, youtube, while_asking=swap, mode="legacy")
         self.assertIn("file changed", text)
-        self.assertEqual(youtube.sent, [])
+        self.assertEqual((error, youtube.sent), (True, []))
+
+    def test_no_change_needs_no_question(self):
+        youtube = FakeYouTube()
+        error, text = self.call("update_channel", {"description": "old"}, youtube)
+        self.assertEqual((error, self.asked, youtube.sent), (False, [], []), text)
 
     def test_planned_video_stays_private_until_then(self):
         youtube = FakeYouTube()
@@ -146,16 +157,14 @@ class ServerTest(unittest.TestCase):
 
     def test_schedule_shows_every_video_and_keeps_its_settings(self):
         youtube = FakeYouTube()
-        window = "import sys, pathlib; pathlib.Path(__file__).with_name('shown').write_bytes(sys.stdin.buffer.read()); print('yes')"
         times = {"a_1": "2999-01-02T18:00:00+01:00", "b_2": "2999-01-01T18:00:00+01:00"}
-        error, text = self.call("schedule_videos", {"times": times, "ai_content": True}, youtube, window)
+        error, text = self.call("schedule_videos", {"times": times, "ai_content": True}, youtube)
         self.assertFalse(error, text)
         self.assertEqual(json.loads(text), times)
         self.assertEqual([body for _, body, _ in youtube.sent], [{"id": name, "status": {
             "privacyStatus": "private", "license": "youtube", "embeddable": False, "publicStatsViewable": True,
             "selfDeclaredMadeForKids": False, "publishAt": times[name], "containsSyntheticMedia": True}} for name in ("b_2", "a_1")])
-        shown = json.loads((self.folder / "shown").read_text())["fields"]
-        self.assertEqual([value[-3:] for value in shown.values() if "youtu.be" in str(value)], ["b_2", "a_1"])
+        self.assertEqual([line[-3:] for line in self.asked[0].splitlines() if "youtu.be" in line], ["b_2", "a_1"])
 
     def test_schedule_refuses_what_would_surprise(self):
         for name, time, reason in (("seen", "2999-01-01T18:00:00Z", "is public"), ("gone", "2999-01-01T18:00:00Z", "no video"),
@@ -215,17 +224,6 @@ class ServerTest(unittest.TestCase):
             async with Client(stdio_client(StdioServerParameters(command=sys.executable, args=["-m", "youtube_mcp.server"]))) as client:
                 return {tool.name for tool in (await client.list_tools()).tools}
         self.assertEqual(anyio.run(run), {"login", "channels", "update_channel", "upload_video", "schedule_videos"})
-
-    def test_window(self):
-        """Opens the real window for a moment, once with a click on the button and once closed."""
-        code = ("import json, sys; from youtube_mcp.window import create; "
-                "root = create({'action': 'Upload video', 'channel': 'Test', 'fields': {'title': 'é'}, 'file': None}, lambda: print('yes'));"
-                "root.after(300, root.yes.invoke if sys.argv[1] == 'click' else root.destroy); root.mainloop()")
-        for way, answer in (("click", "yes"), ("close", "")):
-            window = subprocess.run([sys.executable, "-c", code, way], capture_output=True, text=True)
-            if "no display" in window.stderr:
-                self.skipTest("no screen")
-            self.assertEqual(window.stdout.strip(), answer, window.stderr)
 
 
 if __name__ == "__main__":

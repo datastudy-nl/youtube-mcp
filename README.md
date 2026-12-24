@@ -2,7 +2,7 @@
 
 Let your AI upload videos to YouTube and set up your channel, while you approve every change yourself.
 
-Before anything is sent, a window opens on your computer with the channel, the title, the description and everything else that will be published. You can play the video from there. Nothing happens until you click the button. Closing the window, or 15 minutes without a click, counts as no.
+Before anything is sent, you get a question in your chat with the channel, the title, the description and everything else that will be published. Nothing happens until you accept it. Declining or closing the question counts as no.
 
 ## Tools
 
@@ -18,7 +18,7 @@ YouTube has no API for the channel name, handle, profile picture and links. Chan
 
 ## Install
 
-You need Python 3.11 or newer with Tk (on Debian and Ubuntu: `sudo apt install python3-tk`) and [uv](https://docs.astral.sh/uv/).
+You need Python 3.11 or newer, [uv](https://docs.astral.sh/uv/), and a chat app that supports MCP elicitation, such as Claude Code. In an app without it, only `login` and `channels` work.
 
 ### 1. Get a Google OAuth client
 
@@ -57,8 +57,8 @@ Other apps that take a JSON block:
 ## Good to know
 
 - **Your login** is saved in `.youtube-mcp/tokens/` in your home folder, one pickle file per channel. Whoever has that file can manage your channel, so don't share it. Loading a pickle can run code, so never put somebody else's file there. You can end a login in your [Google account](https://myaccount.google.com/connections).
-- **What the window protects:** an AI can't approve an upload through this server. An AI that may also run any command on your computer, or control your mouse, could go around the window. Keep those permissions tight.
-- **The server must run on the computer you sit at**, because the window opens there.
+- **What the question protects:** your chat app asks you, not the AI, so an AI can't approve its own upload through this server. An AI that may also run any command on your computer could go around it. Keep those permissions tight.
+- **Login opens your browser**, so run the server on the computer you sit at, at least for the login.
 - **Limits:** YouTube allows 100 uploads per day per Google project by default.
 
 ## Develop
@@ -69,6 +69,6 @@ cd youtube-mcp
 uv run python -m unittest discover -s tests
 ```
 
-The tests use a fake YouTube, so they never upload anything. One of them opens the real window for a moment.
+The tests use a fake YouTube, so they never upload anything.
 
 [MIT](LICENSE). Not made or endorsed by YouTube or Google.

@@ -4,6 +4,7 @@ import logging
 import os
 import pickle
 import sys
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from typing import Literal
@@ -29,7 +30,7 @@ APPROVAL_SECONDS = 15 * 60
 logging.getLogger("google_auth_oauthlib").setLevel(logging.WARNING)  # it would log the login code
 
 server = MCPServer("youtube", instructions=(
-    "Uploads videos to YouTube and sets up channels. Each upload and each channel change opens a window on the "
+    "Uploads and schedules videos on YouTube and sets up channels. Each upload and each change opens a window on the "
     "user's computer, and nothing is sent until they click the button there. Tell the user the window is open. "
     "If they say no, stop and ask what they want to change. Never retry on your own."))
 
@@ -297,6 +298,48 @@ async def upload_video(
         except ToolError as error:
             result["thumbnail"] = f"The video is uploaded, but the thumbnail failed. {error}"
     return result
+
+
+@server.tool()
+async def schedule_videos(times: dict[str, AwareDatetime], ai_content: bool, channel: str | None = None) -> dict:
+    """Make private videos that are already on YouTube public at a set time, after the user approves the list in a window.
+
+    Also moves a time that was set before. Only for videos that were never public. New videos can get a time in upload_video.
+
+    Args:
+        times: For every video ID the time it becomes public, such as 2027-01-31T18:00:00+01:00.
+        ai_content: Whether these videos have realistic altered or AI-made content that viewers could take for real.
+            YouTube does not tell what was chosen at the upload, and forgets it when it is not sent again.
+        channel: Handle, such as @name. Only needed when more than one channel is logged in.
+    """
+    youtube = await google(service, channel)
+    target = summary(await google(fetch, youtube))
+    found = await google(youtube.videos().list(part="snippet,status", id=",".join(times), maxResults=50).execute)
+    videos = {video["id"]: video for video in found["items"]}
+    for name, time in times.items():
+        if name not in videos:
+            raise ToolError(f"There is no video {name} on this channel.")
+        if videos[name]["status"]["privacyStatus"] != "private":
+            raise ToolError(f"Video {name} is {videos[name]['status']['privacyStatus']}. Only private videos can be scheduled.")
+        if time <= datetime.now(timezone.utc):
+            raise ToolError(f"The time for {name} is in the past, which would make it public at once.")
+    order = sorted(times, key=times.get)
+    await approve(target, "Schedule videos", {
+        f"{i}. {videos[name]['snippet']['title']}": f"public at {times[name]:%A %d %B %Y %H:%M %z}, https://youtu.be/{name}"
+        for i, name in enumerate(order, 1)} | {"realistic AI content": ai_content})
+
+    done = {}
+    for name in order:
+        # YouTube clears every setting that is missing here, so send the current ones along
+        keep = {key: value for key, value in videos[name]["status"].items()
+                if key in ("privacyStatus", "embeddable", "license", "publicStatsViewable", "selfDeclaredMadeForKids")}
+        status = keep | {"publishAt": times[name].isoformat(), "containsSyntheticMedia": ai_content}
+        try:
+            video = await google(youtube.videos().update(part="status", body={"id": name, "status": status}).execute)
+        except ToolError as error:
+            raise ToolError(f"Scheduled: {', '.join(done) or 'nothing'}. Stopped at {name}. {error}") from error
+        done[name] = video["status"].get("publishAt")
+    return done
 
 
 def main():

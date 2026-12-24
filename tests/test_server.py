@@ -31,12 +31,17 @@ class FakeYouTube:
 
     def __init__(self, fail=None):
         self.sent, self.fail = [], fail
+        self.videos = [{"id": name, "snippet": {"title": "Same title"}, "status": {
+            "privacyStatus": privacy, "uploadStatus": "processed", "license": "youtube", "embeddable": False,
+            "publicStatsViewable": True, "madeForKids": False, "selfDeclaredMadeForKids": False}}
+            for name, privacy in (("a_1", "private"), ("b_2", "private"), ("seen", "public"))]
 
     def request(self, uri, method="GET", body=None, headers=None, **_):
         url = urlparse(uri)
         name = url.path.split("/v3/")[-1]
         if method == "GET":
-            return self.answer({"items": [CHANNEL]})
+            ids = parse_qs(url.query).get("id", [""])[0].split(",")
+            return self.answer({"items": [v for v in self.videos if v["id"] in ids] if name == "videos" else [CHANNEL]})
         if self.fail == name:
             return self.answer({"error": {"message": "not allowed", "code": 403}}, 403)
         if "upload_id" in url.query:
@@ -47,6 +52,8 @@ class FakeYouTube:
             return self.answer({"id": "vid", "status": self.sent[0][1]["status"]})
         is_json = "json" in (headers or {}).get("content-type", "")
         self.sent.append((name, json.loads(body) if is_json else body, parse_qs(url.query)))
+        if method == "PUT" and name == "videos":
+            return self.answer(json.loads(body))
         if name == "videos":
             return self.answer({}, 200, {"location": uri + "&upload_id=1"})
         return self.answer({})
@@ -106,7 +113,8 @@ class ServerTest(unittest.TestCase):
 
     def test_nothing_is_sent_without_a_click(self):
         for window in ("", "print('no')", "raise SystemExit(1)", "print('yes, but no')"):
-            for tool, args in (("upload_video", self.args), ("update_channel", {"description": "new"})):
+            for tool, args in (("upload_video", self.args), ("update_channel", {"description": "new"}),
+                               ("schedule_videos", {"times": {"a_1": "2999-01-01T18:00:00Z"}, "ai_content": False})):
                 youtube = FakeYouTube()
                 error, text = self.call(tool, args, youtube, window)
                 self.assertTrue(error)
@@ -135,6 +143,28 @@ class ServerTest(unittest.TestCase):
         self.assertEqual((status["privacyStatus"], status["publishAt"]), ("private", "2027-01-31T18:00:00+01:00"))
         error, _ = self.call("upload_video", self.args | {"publish_at": "2027-01-31T18:00:00"}, FakeYouTube())
         self.assertTrue(error, "a time without a time zone is unclear")
+
+    def test_schedule_shows_every_video_and_keeps_its_settings(self):
+        youtube = FakeYouTube()
+        window = "import sys, pathlib; pathlib.Path(__file__).with_name('shown').write_bytes(sys.stdin.buffer.read()); print('yes')"
+        times = {"a_1": "2999-01-02T18:00:00+01:00", "b_2": "2999-01-01T18:00:00+01:00"}
+        error, text = self.call("schedule_videos", {"times": times, "ai_content": True}, youtube, window)
+        self.assertFalse(error, text)
+        self.assertEqual(json.loads(text), times)
+        self.assertEqual([body for _, body, _ in youtube.sent], [{"id": name, "status": {
+            "privacyStatus": "private", "license": "youtube", "embeddable": False, "publicStatsViewable": True,
+            "selfDeclaredMadeForKids": False, "publishAt": times[name], "containsSyntheticMedia": True}} for name in ("b_2", "a_1")])
+        shown = json.loads((self.folder / "shown").read_text())["fields"]
+        self.assertEqual([value[-3:] for value in shown.values() if "youtu.be" in str(value)], ["b_2", "a_1"])
+
+    def test_schedule_refuses_what_would_surprise(self):
+        for name, time, reason in (("seen", "2999-01-01T18:00:00Z", "is public"), ("gone", "2999-01-01T18:00:00Z", "no video"),
+                                   ("a_1", "2020-01-01T18:00:00Z", "in the past"), ("a_1", "2999-01-01T18:00:00", "timezone")):
+            youtube = FakeYouTube()
+            error, text = self.call("schedule_videos", {"times": {name: time}, "ai_content": False}, youtube)
+            self.assertTrue(error)
+            self.assertIn(reason, text)
+            self.assertEqual(youtube.sent, [])
 
     def test_video_survives_a_failed_thumbnail(self):
         error, text = self.call("upload_video", self.args | {"thumbnail": str(self.video)}, FakeYouTube(fail="thumbnails/set"))
@@ -184,7 +214,7 @@ class ServerTest(unittest.TestCase):
         async def run():
             async with Client(stdio_client(StdioServerParameters(command=sys.executable, args=["-m", "youtube_mcp.server"]))) as client:
                 return {tool.name for tool in (await client.list_tools()).tools}
-        self.assertEqual(anyio.run(run), {"login", "channels", "update_channel", "upload_video"})
+        self.assertEqual(anyio.run(run), {"login", "channels", "update_channel", "upload_video", "schedule_videos"})
 
     def test_window(self):
         """Opens the real window for a moment, once with a click on the button and once closed."""

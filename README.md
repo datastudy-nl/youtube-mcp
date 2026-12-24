@@ -11,6 +11,7 @@ Before anything is sent, a window opens on your computer with the channel, the t
 | `login` | Opens Google in your browser, where you sign in and pick a channel. Once per channel. | You sign in yourself |
 | `channels` | Lists the channels you logged in to, with their settings. | No, it only reads |
 | `upload_video` | Uploads a video with title, description, tags, category, language, visibility, planned time, thumbnail, and the made for kids, AI content and paid promotion statements. | Yes, for every video |
+| `schedule_videos` | Gives private videos that are already on YouTube the time they become public, or moves that time. | Yes, one list for all of them |
 | `update_channel` | Changes the description, keywords, country, language, trailer, made for kids setting, banner and watermark. What you don't mention stays the same. | Yes, for every change |
 
 YouTube has no API for the channel name, handle, profile picture and links. Change those in [YouTube Studio](https://studio.youtube.com).

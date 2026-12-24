@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+dist/
+# never publish a login
+client_secret*.json
+*.pickle

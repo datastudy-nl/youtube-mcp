@@ -1,0 +1,16 @@
+[project]
+name = "youtube-mcp"
+version = "0.1.0"
+description = "MCP server that uploads videos to YouTube and sets up channels. You approve every change yourself."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = ["mcp>=2.4,<3", "google-api-python-client>=2.204", "google-auth-oauthlib>=1.6"]
+
+[project.scripts]
+youtube-mcp = "youtube_mcp.server:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+

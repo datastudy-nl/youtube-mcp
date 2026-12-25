@@ -192,9 +192,9 @@ async def update_channel(
     steps = {}
     names = {"language": "defaultLanguage", "trailer": "unsubscribedTrailer"}
     branding = {names.get(name, name): value for name, value in changes.items() if name != "made_for_kids"}
+    # YouTube clears every setting that is missing here, so send the current ones along
+    body = {"id": current["id"], "brandingSettings": {"channel": current["brandingSettings"].get("channel", {}) | branding}}
     if branding:
-        # YouTube clears every setting that is missing here, so send the current ones along
-        body = {"id": current["id"], "brandingSettings": {"channel": current["brandingSettings"].get("channel", {}) | branding}}
         steps["settings"] = youtube.channels().update(part="brandingSettings", body=body)
     if "made_for_kids" in changes:
         steps["made_for_kids"] = youtube.channels().update(
@@ -208,7 +208,10 @@ async def update_channel(
     done = []
     for name, request in steps.items():
         try:
-            await google(request.execute)
+            result = await google(request.execute)
+            if name == "banner":  # so far YouTube only has the picture, it is not on the channel yet
+                body["brandingSettings"]["image"] = {"bannerExternalUrl": result["url"]}
+                await google(youtube.channels().update(part="brandingSettings", body=body).execute)
         except ToolError as error:
             raise ToolError(f"Changed: {', '.join(done) or 'nothing'}. Stopped at {name}. {error}") from error
         done.append(name)

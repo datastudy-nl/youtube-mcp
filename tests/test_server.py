@@ -57,7 +57,7 @@ class FakeYouTube:
             return self.answer(json.loads(body))
         if name == "videos":
             return self.answer({}, 200, {"location": uri + "&upload_id=1"})
-        return self.answer({})
+        return self.answer({"url": "https://banner"} if name == "channelBanners/insert" else {})
 
     @staticmethod
     def answer(data, status=200, headers=None):
@@ -188,6 +188,15 @@ class ServerTest(unittest.TestCase):
         self.assertEqual([name for name, *_ in youtube.sent], ["channels"])
         self.assertEqual(youtube.sent[0][1]["brandingSettings"]["channel"],
                          {"title": "Test", "description": "new", "keywords": "keep me", "country": "NL"})
+
+    def test_banner_is_put_on_the_channel(self):
+        youtube = FakeYouTube()
+        error, text = self.call("update_channel", {"banner": str(self.video)}, youtube)
+        self.assertFalse(error, text)
+        self.assertEqual([name for name, *_ in youtube.sent], ["channelBanners/insert", "channels"])
+        self.assertEqual(youtube.sent[1][1]["brandingSettings"], {
+            "channel": {"title": "Test", "description": "old", "keywords": "keep me", "country": "NL"},
+            "image": {"bannerExternalUrl": "https://banner"}})
 
     def test_channel_says_how_far_it_got(self):
         error, text = self.call("update_channel", {"keywords": ["ai", "two words"], "banner": str(self.video)},
